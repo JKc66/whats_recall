@@ -9,6 +9,10 @@ interface MessageListProps {
   onQuoteClick: (_messageId: string) => void;
   findMessage: (_stanzaId: string) => Message | undefined;
   highlightQuery?: string;
+  hasMore?: boolean;
+  isLoadingOlder?: boolean;
+  onLoadOlder?: () => void;
+  isLoadingNewer?: boolean;
 }
 
 const messageListDateFormatter = new Intl.DateTimeFormat(undefined, {
@@ -116,6 +120,11 @@ export default function MessageList(props: MessageListProps) {
 
   return (
     <div class="flex-1 flex flex-col-reverse gap-1.5 px-6 py-6 pb-24">
+      <Show when={props.isLoadingNewer}>
+        <div class="flex justify-center py-3">
+          <span class="text-label">LOADING_NEWER...</span>
+        </div>
+      </Show>
       <For each={grouped()}>
         {(group) => (
           <>
@@ -154,6 +163,27 @@ export default function MessageList(props: MessageListProps) {
           </>
         )}
       </For>
+      <Show when={props.isLoadingOlder}>
+        <div class="flex justify-center py-4">
+          <span class="text-label">LOADING_OLDER...</span>
+        </div>
+      </Show>
+      <Show when={!props.isLoadingOlder && props.hasMore}>
+        <div class="flex justify-center py-4">
+          <button
+            type="button"
+            class="tag hover:border-text-primary hover:text-text-primary cursor-pointer transition-colors"
+            onClick={() => props.onLoadOlder?.()}
+          >
+            LOAD_OLDER_MESSAGES
+          </button>
+        </div>
+      </Show>
+      <Show when={!props.isLoadingOlder && !props.hasMore && props.messages.length > 0}>
+        <div class="flex justify-center py-4">
+          <span class="text-metadata opacity-60">BEGINNING_OF_HISTORY</span>
+        </div>
+      </Show>
     </div>
   );
 }

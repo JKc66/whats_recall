@@ -68,7 +68,10 @@ const chatsRouter = (client: WhatsAppConnection) => {
       });
     }
     if (query.length < 2) return c.json({ messages: [] });
-    const messages = db.searchMessages(query);
+    const chatId = c.req.query('chatId') || undefined;
+    const onlyDeleted = c.req.query('onlyDeleted') === 'true';
+    const limit = clampQueryLimit(c.req.query('limit'), 50, 200);
+    const messages = db.searchMessages(query, limit, chatId, onlyDeleted);
     return c.json({ messages });
   });
 
@@ -85,11 +88,32 @@ const chatsRouter = (client: WhatsAppConnection) => {
     const chatId = c.req.param('chatId') as string;
 
     const limit = clampQueryLimit(c.req.query('limit'), 200, 1000);
+    const rawFilter = c.req.query('filter');
+    const filter = rawFilter === 'deleted' || rawFilter === 'media' ? rawFilter : 'all';
 
-    let before: number | null = c.req.query('before') ? parseInt(c.req.query('before') as string, 10) : null;
-    if (before !== null && (Number.isNaN(before) || before < 0)) before = null;
+    const around = c.req.query('around');
+    if (around && around.length > 0 && around.length <= 256) {
+      const result = db.getMessagesAround(chatId, around, limit, filter);
+      if (!result) {
+        return c.json({ messages: [], hasMore: false, hasNewer: false, targetMessageId: null });
+      }
+      return c.json(result);
+    }
 
-    return c.json({ messages: db.getMessages(chatId, limit, before) });
+    const parseTs = (raw: string | undefined): number | null => {
+      if (!raw) return null;
+      const n = parseInt(raw, 10);
+      return Number.isNaN(n) || n < 0 ? null : n;
+    };
+    const parseCursorId = (raw: string | undefined): string | null =>
+      raw && raw.length > 0 && raw.length <= 256 ? raw : null;
+
+    const before = parseTs(c.req.query('before'));
+    const beforeId = parseCursorId(c.req.query('beforeId'));
+    const after = parseTs(c.req.query('after'));
+    const afterId = parseCursorId(c.req.query('afterId'));
+
+    return c.json(db.getMessagesPage(chatId, { limit, before, beforeId, after, afterId, filter }));
   });
 
   chats.post('/:chatId/read', bodyLimit(mutationBodyLimit), async (c) => {

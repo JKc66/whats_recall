@@ -101,18 +101,79 @@ export async function markChatAsRead(chatId: string): Promise<void> {
   });
 }
 
+export type MessageFilter = "all" | "deleted" | "media";
+
+export interface MessagesPageResponse {
+  messages: Message[];
+  hasMore: boolean;
+  hasNewer: boolean;
+  targetMessageId?: string | null;
+}
+
+export interface FetchMessagesOptions {
+  limit?: number;
+  before?: number | null;
+  beforeId?: string | null;
+  after?: number | null;
+  afterId?: string | null;
+  around?: string | null;
+  filter?: MessageFilter;
+  silent?: boolean;
+}
+
 export async function fetchMessages(
   chatId: string,
-  limit = 200,
-  silent = false
-): Promise<Message[] | null> {
-  const data = await request<{ messages: Message[] }>(
-    `${BASE_URL}/api/chats/${encodeURIComponent(chatId)}/messages?limit=${limit}`,
+  opts: FetchMessagesOptions = {}
+): Promise<MessagesPageResponse | null> {
+  const params = new URLSearchParams();
+  params.set("limit", String(opts.limit ?? 100));
+  if (opts.before !== null && opts.before !== undefined) {
+    params.set("before", String(opts.before));
+  }
+  if (opts.beforeId) params.set("beforeId", opts.beforeId);
+  if (opts.after !== null && opts.after !== undefined) {
+    params.set("after", String(opts.after));
+  }
+  if (opts.afterId) params.set("afterId", opts.afterId);
+  if (opts.around) params.set("around", opts.around);
+  if (opts.filter && opts.filter !== "all") params.set("filter", opts.filter);
+
+  const data = await request<MessagesPageResponse>(
+    `${BASE_URL}/api/chats/${encodeURIComponent(chatId)}/messages?${params.toString()}`,
     undefined,
-    silent as any
+    opts.silent as any
   );
-  if (data?.messages) return data.messages;
-  return silent ? null : [];
+  if (data?.messages) {
+    return {
+      messages: data.messages,
+      hasMore: !!data.hasMore,
+      hasNewer: !!data.hasNewer,
+      targetMessageId: data.targetMessageId ?? null,
+    };
+  }
+  return opts.silent
+    ? null
+    : { messages: [], hasMore: false, hasNewer: false, targetMessageId: null };
+}
+
+export async function searchChatMessages(
+  chatId: string,
+  query: string,
+  onlyDeleted = false,
+  limit = 100
+): Promise<Message[]> {
+  const params = new URLSearchParams({
+    q: query,
+    chatId,
+    limit: String(limit),
+  });
+  if (onlyDeleted) params.set("onlyDeleted", "true");
+  const data = await request<{ messages: Message[] }>(
+    `${BASE_URL}/api/chats/search?${params.toString()}`,
+    undefined,
+    true
+  );
+  return data?.messages || [];
 }
 
 export async function fetchMonitored(): Promise<MonitoredChat[]> {

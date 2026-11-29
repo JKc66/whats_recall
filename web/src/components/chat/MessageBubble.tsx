@@ -69,7 +69,7 @@ export function MessageBubble(props: MessageBubbleProps) {
     const reply = replyData();
     if (!reply?.stanzaId) return;
     const target = props.findMessage(reply.stanzaId);
-    if (target) props.onQuoteClick(target.message_id);
+    props.onQuoteClick(target ? target.message_id : reply.stanzaId);
   }
 
   return (
@@ -265,7 +265,11 @@ export function ImageGroup(props: {
       <div class="grid gap-0.5 rounded-lg overflow-hidden my-1" classList={{ "grid-cols-1": imageCount() === 1, "grid-cols-2": imageCount() > 1 }}>
         <For each={imageMessages()}>
           {(msg, idx) => (
-            <div class="relative aspect-square cursor-pointer overflow-hidden group" classList={{ "opacity-60 grayscale": !!msg.is_deleted, "row-span-2 aspect-auto": imageCount() === 3 && idx() === 0 }}>
+            <div
+              class="relative aspect-square cursor-pointer overflow-hidden group"
+              classList={{ "opacity-60 grayscale": !!msg.is_deleted, "row-span-2 aspect-auto": imageCount() === 3 && idx() === 0 }}
+              data-msg-id={idx() > 0 ? msg.message_id : undefined}
+            >
               <img src={mediaUrl(msg.media_path!)} alt="Image" loading="lazy" class="w-full h-full object-cover transition-opacity hover:opacity-90 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset ring-accent" onClick={() => props.onImageClick(mediaUrl(msg.media_path!))} role="button" tabIndex={0} onKeyDown={(e) => {
                 if (e.key === "Enter" || e.key === " ") {
                   e.preventDefault();

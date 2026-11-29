@@ -27,6 +27,12 @@ import {
   messageCache,
   prefetchInProgress,
   setIsFetchingMessages,
+  showOnlyDeleted,
+  setHasMoreMessages,
+  hasNewerMessages,
+  setHasNewerMessages,
+  setIsLoadingOlder,
+  setIsLoadingNewer,
 } from "./store";
 import {
   avatarBgColor,
@@ -83,8 +89,8 @@ export default function Sidebar() {
     if (messageCache.has(chatId) || prefetchInProgress.has(chatId)) return;
     prefetchInProgress.add(chatId);
     try {
-      const msgs = await fetchMessages(chatId, 200, true);
-      if (msgs) messageCache.set(chatId, msgs);
+      const res = await fetchMessages(chatId, { limit: 100, silent: true });
+      if (res) messageCache.set(chatId, { messages: res.messages, hasMore: res.hasMore });
     } catch { /* ignored */ }
     finally { prefetchInProgress.delete(chatId); }
   }
@@ -93,21 +99,25 @@ export default function Sidebar() {
     const q = searchQuery().trim();
     setJumpToQuery(q.length >= 2 ? q : null);
 
-    // Instant switch if we have cached data
-    const cached = messageCache.get(chatId);
+    const activeFilter = showOnlyDeleted() ? "deleted" : "all";
+    setHasNewerMessages(false);
+    setIsLoadingOlder(false);
+    setIsLoadingNewer(false);
+
+    // Instant switch if we have cached data for unfiltered latest view
+    const cached = activeFilter === "all" ? messageCache.get(chatId) : undefined;
     if (cached) {
-      setMessages(cached);
+      setMessages(cached.messages);
+      setHasMoreMessages(cached.hasMore);
       setIsFetchingMessages(false);
     } else {
-      setMessages([]); // Clear if no cache
+      setMessages([]);
+      setHasMoreMessages(false);
       setIsFetchingMessages(true);
     }
 
     setCurrentChatId(chatId);
     setView("chats");
-    
-    // ... mark chat as read ... (omitting for brevity in this chunk search)
-    // Actually I should just find the right lines to replace.
 
     const chatList = chats();
     const chatToUpdate = chatList.find((c) => c.chat_id === chatId);
@@ -121,17 +131,25 @@ export default function Sidebar() {
     }
 
     try {
-      const msgs = await fetchMessages(chatId);
-      if (msgs) {
-        const currentMsgs = messages();
-        const hasChanged = currentMsgs.length !== msgs.length || 
-                          (msgs.length > 0 && currentMsgs.length > 0 && 
-                           msgs[msgs.length-1].message_id !== currentMsgs[currentMsgs.length-1].message_id);
+      const res = await fetchMessages(chatId, { limit: 100, filter: activeFilter });
+      if (res) {
+        if (activeFilter === "all") {
+          messageCache.set(chatId, { messages: res.messages, hasMore: res.hasMore });
+        }
+        const currentFilter = showOnlyDeleted() ? "deleted" : "all";
+        if (currentChatId() === chatId && !hasNewerMessages() && currentFilter === activeFilter) {
+          const currentMsgs = messages();
+          const hasChanged =
+            currentMsgs.length !== res.messages.length ||
+            (res.messages.length > 0 &&
+              currentMsgs.length > 0 &&
+              res.messages[res.messages.length - 1].message_id !==
+                currentMsgs[currentMsgs.length - 1].message_id);
 
-        messageCache.set(chatId, msgs);
-        // Only trigger a re-render if the content actually changed or we aren't displaying this chat yet
-        if (currentChatId() === chatId && (hasChanged || currentMsgs.length === 0)) {
-          setMessages(msgs);
+          if (hasChanged || currentMsgs.length === 0) {
+            setMessages(res.messages);
+            setHasMoreMessages(res.hasMore);
+          }
         }
       }
     } catch {

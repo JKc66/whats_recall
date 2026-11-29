@@ -15,6 +15,9 @@ import {
   currentChatId,
   setMessages,
   messageCache,
+  hasNewerMessages,
+  setHasMoreMessages,
+  showOnlyDeleted,
 } from "./store";
 import { notify } from "./notify";
 import type { Message, Chat } from "./types";
@@ -39,6 +42,15 @@ export default function App() {
     startFocusRefresh();
   }
 
+  function mergeMessages(existing: Message[], incoming: Message[]): Message[] {
+    const map = new Map<string, Message>();
+    for (const m of existing) map.set(m.message_id, m);
+    for (const m of incoming) map.set(m.message_id, m);
+    return Array.from(map.values()).sort(
+      (a, b) => a.timestamp - b.timestamp || a.message_id.localeCompare(b.message_id),
+    );
+  }
+
   async function silentRefresh() {
     const now = Date.now();
     if (now - lastRefresh < REFRESH_COOLDOWN) return;
@@ -49,11 +61,19 @@ export default function App() {
     if (s) setStats(s);
 
     const chatId = currentChatId();
-    if (chatId) {
-      const msgs = await fetchMessages(chatId, 200, true);
-      if (msgs) {
-        messageCache.set(chatId, msgs);
-        if (currentChatId() === chatId) setMessages(msgs);
+    if (chatId && !hasNewerMessages() && !showOnlyDeleted()) {
+      const res = await fetchMessages(chatId, { limit: 100, silent: true });
+      if (res) {
+        messageCache.set(chatId, { messages: res.messages, hasMore: res.hasMore });
+        if (currentChatId() === chatId && !hasNewerMessages() && !showOnlyDeleted()) {
+          setMessages((prev) => {
+            if (prev.length === 0) {
+              setHasMoreMessages(res.hasMore);
+              return res.messages;
+            }
+            return mergeMessages(prev, res.messages);
+          });
+        }
       }
     }
   }
@@ -123,17 +143,28 @@ export default function App() {
           ];
         });
 
-        if (currentChatId() === chatId) {
-          const normalized: Message = {
-            ...msg,
-            is_from_me: msg.is_from_me ? 1 : 0,
-            is_deleted: 0,
-            deleted_at: null,
-            is_view_once: msg.is_view_once ? 1 : 0,
-            reactions: [],
-            edits: [],
-          };
-          setMessages((m) => [...m, normalized]);
+        const normalized: Message = {
+          ...msg,
+          is_from_me: msg.is_from_me ? 1 : 0,
+          is_deleted: 0,
+          deleted_at: null,
+          is_view_once: msg.is_view_once ? 1 : 0,
+          reactions: [],
+          edits: [],
+        };
+
+        const cached = messageCache.get(chatId);
+        if (cached && !cached.messages.some((m) => m.message_id === normalized.message_id)) {
+          messageCache.set(chatId, {
+            ...cached,
+            messages: [...cached.messages, normalized],
+          });
+        }
+
+        if (currentChatId() === chatId && !hasNewerMessages() && !showOnlyDeleted()) {
+          setMessages((m) =>
+            m.some((x) => x.message_id === normalized.message_id) ? m : [...m, normalized],
+          );
         }
       }
 
@@ -145,14 +176,40 @@ export default function App() {
           msg.body ? msg.body.slice(0, 80) : "MEDIA_CONTENT",
         );
 
-        if (currentChatId() === msg.chat_id) {
-          setMessages((prev) =>
-            prev.map((m) =>
+        const cached = messageCache.get(msg.chat_id);
+        if (cached) {
+          messageCache.set(msg.chat_id, {
+            ...cached,
+            messages: cached.messages.map((m) =>
               m.message_id === msg.message_id
                 ? { ...m, is_deleted: 1, deleted_at: msg.deleted_at }
                 : m,
             ),
-          );
+          });
+        }
+
+        if (currentChatId() === msg.chat_id) {
+          setMessages((prev) => {
+            const exists = prev.some((m) => m.message_id === msg.message_id);
+            if (exists) {
+              return prev.map((m) =>
+                m.message_id === msg.message_id
+                  ? { ...m, is_deleted: 1, deleted_at: msg.deleted_at }
+                  : m,
+              );
+            }
+            if (showOnlyDeleted() && !hasNewerMessages()) {
+              return mergeMessages(prev, [
+                {
+                  ...msg,
+                  is_deleted: 1,
+                  reactions: msg.reactions || [],
+                  edits: msg.edits || [],
+                },
+              ]);
+            }
+            return prev;
+          });
         }
 
         setChats((prev) => {

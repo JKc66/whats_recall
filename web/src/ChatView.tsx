@@ -10,6 +10,7 @@ import {
   currentChatId,
   setCurrentChatId,
   messages,
+  setMessages,
   chats,
   showOnlyDeleted,
   setShowOnlyDeleted,
@@ -18,7 +19,19 @@ import {
   setJumpToQuery,
   searchQuery,
   isFetchingMessages,
+  setIsFetchingMessages,
+  hasMoreMessages,
+  setHasMoreMessages,
+  hasNewerMessages,
+  setHasNewerMessages,
+  isLoadingOlder,
+  setIsLoadingOlder,
+  isLoadingNewer,
+  setIsLoadingNewer,
+  messageCache,
 } from "./store";
+import { fetchMessages, searchChatMessages } from "./api";
+import type { Message } from "./types";
 import { MessageSquareIcon, SettingsIcon, XIcon, ArrowDownIcon, SearchIcon, ArrowUpIcon } from "./components/Icons";
 import ChatHeader from "./components/chat/ChatHeader";
 import MessageList, { formatDateForTimestamp } from "./components/chat/MessageList";
@@ -31,68 +44,315 @@ export default function ChatView() {
   const [stickyDate, setStickyDate] = createSignal<string | null>(null);
   const [searchMatchIds, setSearchMatchIds] = createSignal<string[]>([]);
   const [searchMatchIndex, setSearchMatchIndex] = createSignal(0);
+  const [galleryMedia, setGalleryMedia] = createSignal<Message[]>([]);
+  const [galleryHasMore, setGalleryHasMore] = createSignal(false);
+  const [galleryLoading, setGalleryLoading] = createSignal(false);
   let containerRef: HTMLDivElement | undefined;
   let stickyRafId = 0;
+  let filterSeq = 0;
+  let jumpSeq = 0;
+  let mediaSeq = 0;
+  let searchSeq = 0;
 
   const chat = () => chats().find((c) => c.chat_id === currentChatId());
 
-  let lastScrolledState: string | null = null;
+  function dedupeMergeSorted(existing: Message[], incoming: Message[]): Message[] {
+    const map = new Map<string, Message>();
+    for (const m of existing) map.set(m.message_id, m);
+    for (const m of incoming) map.set(m.message_id, m);
+    return Array.from(map.values()).sort(
+      (a, b) => a.timestamp - b.timestamp || a.message_id.localeCompare(b.message_id),
+    );
+  }
 
-  // Auto-scroll on chat change or message updates
+  function mergeMediaGallery(existing: Message[], incomingDesc: Message[]): Message[] {
+    const seen = new Set<string>();
+    const out: Message[] = [];
+    for (const m of [...existing, ...incomingDesc]) {
+      if (!m.has_media || !m.media_path || m.type === "sticker") continue;
+      if (seen.has(m.media_path)) continue;
+      seen.add(m.media_path);
+      out.push(m);
+    }
+    return out;
+  }
+
+  function scrollDomToMessage(messageId: string) {
+    if (!containerRef) return false;
+    const escaped = typeof CSS !== "undefined" && CSS.escape ? CSS.escape(messageId) : messageId.replace(/"/g, '\\"');
+    const el = containerRef.querySelector(`[data-msg-id="${escaped}"]`) as HTMLElement | null;
+    if (!el) return false;
+    el.scrollIntoView({ behavior: "smooth", block: "center" });
+    el.classList.add("msg-highlight");
+    setTimeout(() => el.classList.remove("msg-highlight"), 1500);
+    return true;
+  }
+
+  async function jumpToMessage(messageId: string) {
+    if (viewMode() === "messages" && scrollDomToMessage(messageId)) {
+      return;
+    }
+
+    const cid = currentChatId();
+    if (!cid) return;
+
+    const seq = ++jumpSeq;
+    let filter: "all" | "deleted" = showOnlyDeleted() ? "deleted" : "all";
+    let res = await fetchMessages(cid, { around: messageId, limit: 100, filter, silent: true });
+    if (seq !== jumpSeq || currentChatId() !== cid) return;
+
+    if (res && res.messages.length === 0 && filter === "deleted") {
+      setShowOnlyDeleted(false);
+      filter = "all";
+      res = await fetchMessages(cid, { around: messageId, limit: 100, filter, silent: true });
+      if (seq !== jumpSeq || currentChatId() !== cid) return;
+    }
+
+    if (res && res.messages.length > 0) {
+      setMessages(res.messages);
+      setHasMoreMessages(res.hasMore);
+      setHasNewerMessages(res.hasNewer);
+      const targetId = res.targetMessageId || messageId;
+      requestAnimationFrame(() => {
+        requestAnimationFrame(() => {
+          scrollDomToMessage(targetId);
+        });
+      });
+    }
+  }
+
+  async function runSearchJump(cid: string, query: string, onlyDeleted: boolean, seq: number) {
+    const matches = await searchChatMessages(cid, query, onlyDeleted, 100);
+    if (seq !== searchSeq || currentChatId() !== cid) return;
+    const ids = matches.map((m) => m.message_id);
+    setSearchMatchIds(ids);
+    setSearchMatchIndex(0);
+    if (ids.length > 0) {
+      jumpToMessage(ids[0]);
+    }
+  }
+
+  async function loadInitialMedia(cid: string, seq: number) {
+    setGalleryMedia([]);
+    setGalleryHasMore(false);
+    setGalleryLoading(true);
+    try {
+      const res = await fetchMessages(cid, { limit: 60, filter: "media", silent: true });
+      if (seq !== mediaSeq || currentChatId() !== cid || viewMode() !== "media") return;
+      if (res) {
+        setGalleryMedia(mergeMediaGallery([], [...res.messages].reverse()));
+        setGalleryHasMore(res.hasMore);
+      }
+    } finally {
+      if (seq === mediaSeq) setGalleryLoading(false);
+    }
+  }
+
+  // Trigger full-history chat search jump when opening a chat from search
   createEffect(() => {
-    const msgs = displayMessages();
     const cid = currentChatId();
     const mode = viewMode();
-    const stateKey = `${cid}:${mode}`;
-
-    if (cid && mode === "messages" && msgs.length > 0) {
-      if (msgs[0].chat_id === cid && lastScrolledState !== stateKey) {
-        lastScrolledState = stateKey;
-        const q = jumpToQuery();
-        if (q) {
-          const lower = q.toLowerCase();
-          const matches = msgs
-            .filter((m) => (m.body || "").toLowerCase().includes(lower))
-            .map((m) => m.message_id);
-          setSearchMatchIds(matches);
-          setSearchMatchIndex(0);
-          setJumpToQuery(null);
-          // ⚡ Bolt Optimization: Replaced arbitrary 80ms setTimeout with double requestAnimationFrame.
-          // This guarantees the browser has fully painted the new DOM content (messages)
-          // before we calculate the exact scroll position, preventing race conditions and unnecessary delays.
-          requestAnimationFrame(() => {
-            requestAnimationFrame(() => {
-              if (matches.length > 0) {
-                scrollToMessage(matches[0]);
-              }
-            });
-          });
-        } else {
-          setSearchMatchIds([]);
-        }
-      }
-    }
+    const q = jumpToQuery();
 
     if (!cid) {
-      lastScrolledState = null;
       setSearchMatchIds([]);
+      setSearchMatchIndex(0);
+      setViewMode("messages");
+      return;
+    }
+
+    if (mode === "messages" && q) {
+      setJumpToQuery(null);
+      const seq = ++searchSeq;
+      void runSearchJump(cid, q, showOnlyDeleted(), seq);
     }
   });
+
+  // Load server-side media gallery across full history when Media tab is active
+  createEffect(() => {
+    const cid = currentChatId();
+    const mode = viewMode();
+
+    if (!cid || mode !== "media") {
+      if (!cid) {
+        setGalleryMedia([]);
+        setGalleryHasMore(false);
+        setGalleryLoading(false);
+      }
+      return;
+    }
+
+    const seq = ++mediaSeq;
+    void loadInitialMedia(cid, seq);
+  });
+
+  async function loadMoreMedia() {
+    const cid = currentChatId();
+    const current = galleryMedia();
+    if (!cid || current.length === 0 || !galleryHasMore() || galleryLoading()) return;
+
+    const seq = mediaSeq;
+    setGalleryLoading(true);
+    try {
+      const oldest = current[current.length - 1];
+      const res = await fetchMessages(cid, {
+        limit: 60,
+        before: oldest.timestamp,
+        beforeId: oldest.message_id,
+        filter: "media",
+        silent: true,
+      });
+      if (seq !== mediaSeq || currentChatId() !== cid) return;
+      if (res) {
+        setGalleryMedia((prev) => mergeMediaGallery(prev, [...res.messages].reverse()));
+        setGalleryHasMore(res.hasMore);
+      }
+    } finally {
+      if (seq === mediaSeq) setGalleryLoading(false);
+    }
+  }
+
+  async function handleShowOnlyDeletedChange(nextVal: boolean) {
+    setShowOnlyDeleted(nextVal);
+    const cid = currentChatId();
+    if (!cid) return;
+
+    const seq = ++filterSeq;
+    setHasNewerMessages(false);
+    setSearchMatchIds([]);
+    setSearchMatchIndex(0);
+    const filter = nextVal ? "deleted" : "all";
+
+    setIsFetchingMessages(true);
+    try {
+      const res = await fetchMessages(cid, { limit: 100, filter, silent: true });
+      if (seq !== filterSeq || currentChatId() !== cid) return;
+      if (res) {
+        setMessages(res.messages);
+        setHasMoreMessages(res.hasMore);
+        setHasNewerMessages(false);
+        if (!nextVal) {
+          messageCache.set(cid, { messages: res.messages, hasMore: res.hasMore });
+        }
+      }
+    } finally {
+      if (seq === filterSeq) setIsFetchingMessages(false);
+    }
+  }
+
+  async function loadOlderMessages() {
+    const cid = currentChatId();
+    const current = messages();
+    if (!cid || current.length === 0 || !hasMoreMessages() || isLoadingOlder() || isFetchingMessages()) return;
+
+    setIsLoadingOlder(true);
+    const filter = showOnlyDeleted() ? "deleted" : "all";
+    try {
+      const oldest = current[0];
+      const res = await fetchMessages(cid, {
+        limit: 100,
+        before: oldest.timestamp,
+        beforeId: oldest.message_id,
+        filter,
+        silent: true,
+      });
+      if (currentChatId() !== cid || (showOnlyDeleted() ? "deleted" : "all") !== filter) return;
+      if (res) {
+        setMessages((prev) => dedupeMergeSorted(prev, res.messages));
+        setHasMoreMessages(res.hasMore);
+      }
+    } finally {
+      setIsLoadingOlder(false);
+    }
+  }
+
+  async function loadNewerMessages() {
+    const cid = currentChatId();
+    const current = messages();
+    if (!cid || current.length === 0 || !hasNewerMessages() || isLoadingNewer() || isFetchingMessages()) return;
+
+    setIsLoadingNewer(true);
+    const filter = showOnlyDeleted() ? "deleted" : "all";
+    const prevScrollHeight = containerRef?.scrollHeight ?? 0;
+    const prevScrollTop = containerRef?.scrollTop ?? 0;
+    try {
+      const newest = current[current.length - 1];
+      const res = await fetchMessages(cid, {
+        limit: 100,
+        after: newest.timestamp,
+        afterId: newest.message_id,
+        filter,
+        silent: true,
+      });
+      if (currentChatId() !== cid || (showOnlyDeleted() ? "deleted" : "all") !== filter) return;
+      if (res) {
+        setMessages((prev) => dedupeMergeSorted(prev, res.messages));
+        setHasNewerMessages(res.hasNewer);
+        requestAnimationFrame(() => {
+          if (containerRef) {
+            const newScrollHeight = containerRef.scrollHeight;
+            containerRef.scrollTop = prevScrollTop - (newScrollHeight - prevScrollHeight);
+          }
+        });
+      }
+    } finally {
+      setIsLoadingNewer(false);
+    }
+  }
+
+  async function jumpToLatest() {
+    const cid = currentChatId();
+    if (!cid) return;
+
+    const filter = showOnlyDeleted() ? "deleted" : "all";
+    setIsFetchingMessages(true);
+    try {
+      const res = await fetchMessages(cid, { limit: 100, filter, silent: true });
+      if (currentChatId() === cid && res) {
+        setMessages(res.messages);
+        setHasMoreMessages(res.hasMore);
+        setHasNewerMessages(false);
+        if (filter === "all") {
+          messageCache.set(cid, { messages: res.messages, hasMore: res.hasMore });
+        }
+        requestAnimationFrame(() => scrollToBottom("smooth"));
+      }
+    } finally {
+      setIsFetchingMessages(false);
+    }
+  }
 
   function navigateMatch(dir: 1 | -1) {
     const ids = searchMatchIds();
     if (ids.length === 0) return;
     const next = (searchMatchIndex() + dir + ids.length) % ids.length;
     setSearchMatchIndex(next);
-    scrollToMessage(ids[next]);
+    jumpToMessage(ids[next]);
   }
 
-  // Track scroll position for scroll-to-bottom button + sticky date
+  // Track scroll position for pagination + scroll-to-bottom button + sticky date
   function handleScroll() {
     if (!containerRef) return;
-    const { scrollTop } = containerRef;
-    const isAtBottom = Math.abs(scrollTop) < 150;
+
+    if (viewMode() === "media") {
+      const { scrollTop, scrollHeight, clientHeight } = containerRef;
+      if (scrollHeight - scrollTop - clientHeight < 300 && galleryHasMore() && !galleryLoading()) {
+        loadMoreMedia();
+      }
+      return;
+    }
+
+    const { scrollTop, scrollHeight, clientHeight } = containerRef;
+    const isAtBottom = Math.abs(scrollTop) < 150 && !hasNewerMessages();
     setShowScrollBottom(!isAtBottom);
+
+    const maxScroll = scrollHeight - clientHeight;
+    if (maxScroll > 0 && maxScroll - Math.abs(scrollTop) < 300 && hasMoreMessages() && !isLoadingOlder() && !isFetchingMessages()) {
+      loadOlderMessages();
+    }
+    if (hasNewerMessages() && Math.abs(scrollTop) < 200 && !isLoadingNewer() && !isFetchingMessages()) {
+      loadNewerMessages();
+    }
 
     // Throttled sticky date update via rAF
     if (stickyRafId) return;
@@ -140,17 +400,6 @@ export default function ChatView() {
     return msgs;
   });
 
-  const mediaMessages = createMemo(() => {
-    const seen = new Set<string>();
-    return messages().filter((m) => {
-      const path = m.media_path;
-      if (!m.has_media || !path || m.type === "sticker") return false;
-      if (seen.has(path)) return false;
-      seen.add(path);
-      return true;
-    });
-  });
-
   function closeLightbox() {
     setLightboxSrc(null);
   }
@@ -172,18 +421,6 @@ export default function ChatView() {
 
   function back() {
     setCurrentChatId(null);
-  }
-
-  function scrollToMessage(messageId: string) {
-    if (!containerRef) return;
-    const el = containerRef.querySelector(
-      `[data-msg-id="${messageId}"]`,
-    ) as HTMLElement;
-    if (el) {
-      el.scrollIntoView({ behavior: "smooth", block: "center" });
-      el.classList.add("msg-highlight");
-      setTimeout(() => el.classList.remove("msg-highlight"), 1500);
-    }
   }
 
   // ⚡ Bolt Optimization: Cache message IDs into a Map to prevent O(N) array scans
@@ -236,7 +473,7 @@ export default function ChatView() {
           chat={chat()}
           chatId={currentChatId()!}
           showOnlyDeleted={showOnlyDeleted()}
-          onShowOnlyDeletedChange={setShowOnlyDeleted}
+          onShowOnlyDeletedChange={handleShowOnlyDeletedChange}
           viewMode={viewMode()}
           onViewModeChange={setViewMode}
           onBack={back}
@@ -290,7 +527,11 @@ export default function ChatView() {
           </Show>
 
           <div
-            class="flex-1 overflow-y-auto scrollbar-thin bg-surface flex flex-col-reverse"
+            class="flex-1 overflow-y-auto scrollbar-thin bg-surface flex"
+            classList={{
+              "flex-col-reverse": viewMode() === "messages",
+              "flex-col": viewMode() === "media",
+            }}
             ref={(el) => (containerRef = el)}
             onScroll={handleScroll}
           >
@@ -307,32 +548,39 @@ export default function ChatView() {
                   messages={displayMessages()}
                   isGroup={!!chat()?.is_group}
                   onImageClick={setLightboxSrc}
-                  onQuoteClick={scrollToMessage}
+                  onQuoteClick={jumpToMessage}
                   findMessage={findMessageByStanzaId}
                   highlightQuery={searchQuery()}
+                  hasMore={hasMoreMessages()}
+                  isLoadingOlder={isLoadingOlder()}
+                  onLoadOlder={loadOlderMessages}
+                  isLoadingNewer={isLoadingNewer()}
                 />
               </Show>
             </Show>
 
             <Show when={viewMode() === "media"}>
               <MediaGallery
-                messages={mediaMessages()}
+                messages={galleryMedia()}
                 onImageClick={setLightboxSrc}
                 onJumpToMessage={(id: string) => {
                   setViewMode("messages");
                   requestAnimationFrame(() => {
-                    requestAnimationFrame(() => scrollToMessage(id));
+                    requestAnimationFrame(() => jumpToMessage(id));
                   });
                 }}
+                hasMore={galleryHasMore()}
+                loading={galleryLoading()}
+                onLoadMore={loadMoreMedia}
               />
             </Show>
           </div>
 
           {/* Scroll to Bottom Button - Fixed Position Relative to Parent */}
-          <Show when={viewMode() === "messages" && showScrollBottom() && displayMessages().length > 0}>
+          <Show when={viewMode() === "messages" && (showScrollBottom() || hasNewerMessages()) && displayMessages().length > 0}>
             <button
               class="absolute bottom-6 right-6 w-11 h-11 bg-surface text-text-secondary border border-border rounded-full flex items-center justify-center hover:scale-105 hover:bg-surface-raised active:scale-95 cursor-pointer transition-all animate-in fade-in slide-in-from-bottom-2 z-20"
-              onClick={() => scrollToBottom()}
+              onClick={() => (hasNewerMessages() ? jumpToLatest() : scrollToBottom())}
               aria-label="Scroll to bottom"
             >
               <ArrowDownIcon size={20} stroke-width={2.5} />

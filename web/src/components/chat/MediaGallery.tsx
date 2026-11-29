@@ -7,6 +7,9 @@ interface MediaGalleryProps {
   messages: Message[];
   onImageClick: (_src: string) => void;
   onJumpToMessage: (_id: string) => void;
+  hasMore?: boolean;
+  loading?: boolean;
+  onLoadMore?: () => void;
 }
 
 export default function MediaGallery(props: MediaGalleryProps) {
@@ -15,8 +18,8 @@ export default function MediaGallery(props: MediaGalleryProps) {
       <Show
         when={props.messages.length > 0}
         fallback={
-          <div class="flex flex-col items-center justify-center p-12 text-text-disabled text-sm text-center h-full gap-1">
-            No media found in this chat
+          <div class="flex flex-col items-center justify-center p-12 text-label text-center h-full gap-1 opacity-60">
+            {props.loading ? "LOADING_MEDIA..." : "NO_MEDIA_LOGGED"}
           </div>
         }
       >
@@ -120,6 +123,22 @@ export default function MediaGallery(props: MediaGalleryProps) {
             }}
           </For>
         </div>
+        <Show when={props.loading}>
+          <div class="flex justify-center pt-6">
+            <span class="text-label">LOADING_MEDIA...</span>
+          </div>
+        </Show>
+        <Show when={!props.loading && props.hasMore}>
+          <div class="flex justify-center pt-6">
+            <button
+              type="button"
+              class="tag hover:border-text-primary hover:text-text-primary cursor-pointer transition-colors"
+              onClick={() => props.onLoadMore?.()}
+            >
+              LOAD_MORE_MEDIA
+            </button>
+          </div>
+        </Show>
       </Show>
     </div>
   );

@@ -165,6 +165,39 @@ export function getDb(testDbPath?: string, testMediaDir?: string) {
   seed('whatsapp_pairing_method', 'code');
   seed('max_media_size', '100'); // 100MB default
 
+  type MessageFilter = 'all' | 'deleted' | 'media';
+
+  function getMessageFilterSql(filter: MessageFilter = 'all'): string {
+    if (filter === 'deleted') return 'AND is_deleted = 1';
+    if (filter === 'media') return "AND has_media = 1 AND media_path IS NOT NULL AND type != 'sticker'";
+    return '';
+  }
+
+  function hydrateMessages(messages: WhatsAppMessage[]): WhatsAppMessage[] {
+    if (messages.length === 0) return messages;
+    const ids = messages.map(m => m.message_id);
+    const placeholders = ids.map(() => '?').join(',');
+    const reactionEntries = db.query(`SELECT * FROM reactions WHERE message_id IN (${placeholders}) AND emoji != ''`).all(...ids);
+    const reactionMap: Record<string, any[]> = {};
+    for (const r of reactionEntries as any[]) {
+      if (!reactionMap[r.message_id]) reactionMap[r.message_id] = [];
+      reactionMap[r.message_id].push({ sender_id: r.sender_id, sender_name: r.sender_name, emoji: r.emoji });
+    }
+
+    const edits = db.query(`SELECT * FROM message_edits WHERE message_id IN (${placeholders}) ORDER BY edited_at ASC`).all(...ids);
+    const editMap: Record<string, any[]> = {};
+    for (const e of edits as any[]) {
+      if (!editMap[e.message_id]) editMap[e.message_id] = [];
+      editMap[e.message_id].push({ old_body: e.old_body, new_body: e.new_body, edited_at: e.edited_at });
+    }
+
+    for (const m of messages) {
+      m.reactions = reactionMap[m.message_id] || [];
+      m.edits = editMap[m.message_id] || [];
+    }
+    return messages;
+  }
+
   const dbMethods = {
     // Chat Operations
     upsertChat(chatId: string, name: string, isGroup: boolean, lid: string | null = null) {
@@ -321,29 +354,89 @@ export function getDb(testDbPath?: string, testMediaDir?: string) {
         ? db.query(`SELECT * FROM messages WHERE chat_id = ? AND timestamp < ? ORDER BY timestamp DESC LIMIT ?`).all(chat_id, before, limit).reverse()
         : db.query(`SELECT * FROM messages WHERE chat_id = ? ORDER BY timestamp DESC LIMIT ?`).all(chat_id, limit).reverse();
 
-      const messages = msgs as WhatsAppMessage[];
-      if (messages.length > 0) {
-        const ids = messages.map(m => m.message_id);
-        const reactionEntries = db.query(`SELECT * FROM reactions WHERE message_id IN (${ids.map(() => '?').join(',')}) AND emoji != ''`).all(...ids);
-        const reactionMap: Record<string, any[]> = {};
-        for (const r of reactionEntries as any[]) {
-          if (!reactionMap[r.message_id]) reactionMap[r.message_id] = [];
-          reactionMap[r.message_id].push({ sender_id: r.sender_id, sender_name: r.sender_name, emoji: r.emoji });
-        }
+      return hydrateMessages(msgs as WhatsAppMessage[]);
+    },
 
-        for (const m of messages) {
-          m.reactions = reactionMap[m.message_id] || [];
-        }
+    getMessagesPage(
+      chat_id: string,
+      options: {
+        limit?: number;
+        before?: number | null;
+        beforeId?: string | null;
+        after?: number | null;
+        afterId?: string | null;
+        filter?: MessageFilter;
+      } = {}
+    ): { messages: WhatsAppMessage[]; hasMore: boolean; hasNewer: boolean } {
+      const limit = options.limit ?? 100;
+      const before = options.before ?? null;
+      const beforeId = options.beforeId ?? null;
+      const after = options.after ?? null;
+      const afterId = options.afterId ?? null;
+      const filterSql = getMessageFilterSql(options.filter ?? 'all');
 
-        const edits = db.query(`SELECT * FROM message_edits WHERE message_id IN (${ids.map(() => '?').join(',')}) ORDER BY edited_at ASC`).all(...ids);
-        const editMap: Record<string, any[]> = {};
-        for (const e of edits as any[]) {
-          if (!editMap[e.message_id]) editMap[e.message_id] = [];
-          editMap[e.message_id].push({ old_body: e.old_body, new_body: e.new_body, edited_at: e.edited_at });
-        }
-        for (const m of messages) m.edits = editMap[m.message_id] || [];
+      if (after !== null && after !== undefined) {
+        const cursorSql = afterId
+          ? 'AND (timestamp > ? OR (timestamp = ? AND message_id > ?))'
+          : 'AND timestamp > ?';
+        const params = afterId
+          ? [chat_id, after, after, afterId, limit + 1]
+          : [chat_id, after, limit + 1];
+
+        const rows = db.query(
+          `SELECT * FROM messages WHERE chat_id = ? ${filterSql} ${cursorSql} ORDER BY timestamp ASC, message_id ASC LIMIT ?`
+        ).all(...params) as WhatsAppMessage[];
+
+        const hasNewer = rows.length > limit;
+        const messages = hydrateMessages(rows.slice(0, limit));
+        return { messages, hasMore: false, hasNewer };
       }
-      return messages;
+
+      const cursorSql = before !== null && before !== undefined
+        ? (beforeId ? 'AND (timestamp < ? OR (timestamp = ? AND message_id < ?))' : 'AND timestamp < ?')
+        : '';
+      const params = before !== null && before !== undefined
+        ? (beforeId ? [chat_id, before, before, beforeId, limit + 1] : [chat_id, before, limit + 1])
+        : [chat_id, limit + 1];
+
+      const rows = db.query(
+        `SELECT * FROM messages WHERE chat_id = ? ${filterSql} ${cursorSql} ORDER BY timestamp DESC, message_id DESC LIMIT ?`
+      ).all(...params) as WhatsAppMessage[];
+
+      const hasMore = rows.length > limit;
+      const messages = hydrateMessages(rows.slice(0, limit).reverse());
+      return { messages, hasMore, hasNewer: false };
+    },
+
+    getMessagesAround(
+      chat_id: string,
+      messageId: string,
+      limit = 100,
+      filter: MessageFilter = 'all'
+    ): { messages: WhatsAppMessage[]; hasMore: boolean; hasNewer: boolean; targetMessageId: string } | null {
+      const filterSql = getMessageFilterSql(filter);
+      const target = db.query(
+        `SELECT * FROM messages WHERE chat_id = ? AND (message_id = ? OR original_id = ?) ${filterSql} LIMIT 1`
+      ).get(chat_id, messageId, messageId) as WhatsAppMessage | null;
+
+      if (!target) return null;
+
+      const half = Math.max(1, Math.floor((limit - 1) / 2));
+
+      const olderRows = db.query(
+        `SELECT * FROM messages WHERE chat_id = ? ${filterSql} AND (timestamp < ? OR (timestamp = ? AND message_id < ?)) ORDER BY timestamp DESC, message_id DESC LIMIT ?`
+      ).all(chat_id, target.timestamp, target.timestamp, target.message_id, half + 1) as WhatsAppMessage[];
+      const hasMore = olderRows.length > half;
+      const older = olderRows.slice(0, half).reverse();
+
+      const newerRows = db.query(
+        `SELECT * FROM messages WHERE chat_id = ? ${filterSql} AND (timestamp > ? OR (timestamp = ? AND message_id > ?)) ORDER BY timestamp ASC, message_id ASC LIMIT ?`
+      ).all(chat_id, target.timestamp, target.timestamp, target.message_id, half + 1) as WhatsAppMessage[];
+      const hasNewer = newerRows.length > half;
+      const newer = newerRows.slice(0, half);
+
+      const messages = hydrateMessages([...older, target, ...newer]);
+      return { messages, hasMore, hasNewer, targetMessageId: target.message_id };
     },
 
     getDeletedMessages(limit = 50): WhatsAppMessage[] {
@@ -357,15 +450,27 @@ export function getDb(testDbPath?: string, testMediaDir?: string) {
       `).all(limit) as WhatsAppMessage[];
     },
 
-    searchMessages(query: string, limit = 50): WhatsAppMessage[] {
+    searchMessages(query: string, limit = 50, chatId?: string, onlyDeleted = false): WhatsAppMessage[] {
+      const conditions = [`m.body LIKE ? ESCAPE '\\'`];
+      const params: any[] = [`%${escapeLike(query)}%`];
+
+      if (chatId) {
+        conditions.push('m.chat_id = ?');
+        params.push(chatId);
+      }
+      if (onlyDeleted) {
+        conditions.push('m.is_deleted = 1');
+      }
+      params.push(limit);
+
       return db.query(`
         SELECT m.*, c.name as chat_name, c.is_group
         FROM messages m
-        JOIN chats c ON m.chat_id = c.chat_id
-        WHERE m.body LIKE ? ESCAPE '\\'
-        ORDER BY m.timestamp DESC
+        LEFT JOIN chats c ON m.chat_id = c.chat_id
+        WHERE ${conditions.join(' AND ')}
+        ORDER BY m.timestamp DESC, m.message_id DESC
         LIMIT ?
-      `).all(`%${escapeLike(query)}%`, limit) as WhatsAppMessage[];
+      `).all(...params) as WhatsAppMessage[];
     },
 
     getMediaBySha256(sha256: string) {

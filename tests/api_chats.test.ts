@@ -125,6 +125,89 @@ describe("API /chats", () => {
         const json = await res.json();
         expect(json.messages).toHaveLength(1);
         expect(json.messages[0].body).toBe("Msg 1");
+        expect(json.hasMore).toBe(false);
+        expect(json.hasNewer).toBe(false);
+    });
+
+    test("GET /:chatId/messages should paginate with before/beforeId and after/afterId including duplicate timestamps", async () => {
+        db.upsertChat("chat1", "User 1", false);
+        db.saveMessage({ message_id: "m1", chat_id: "chat1", body: "One", timestamp: 100 });
+        db.saveMessage({ message_id: "m2", chat_id: "chat1", body: "Two-A", timestamp: 200 });
+        db.saveMessage({ message_id: "m3", chat_id: "chat1", body: "Two-B", timestamp: 200 });
+        db.saveMessage({ message_id: "m4", chat_id: "chat1", body: "Three", timestamp: 300 });
+        db.saveMessage({ message_id: "m5", chat_id: "chat1", body: "Four", timestamp: 400 });
+
+        const p1 = await (await chats.request("/chat1/messages?limit=2")).json();
+        expect(p1.messages.map((m: any) => m.message_id)).toEqual(["m4", "m5"]);
+        expect(p1.hasMore).toBe(true);
+        expect(p1.hasNewer).toBe(false);
+
+        const p2 = await (await chats.request(`/chat1/messages?limit=2&before=${p1.messages[0].timestamp}&beforeId=${p1.messages[0].message_id}`)).json();
+        expect(p2.messages.map((m: any) => m.message_id)).toEqual(["m2", "m3"]);
+        expect(p2.hasMore).toBe(true);
+
+        const p3 = await (await chats.request(`/chat1/messages?limit=2&before=${p2.messages[0].timestamp}&beforeId=${p2.messages[0].message_id}`)).json();
+        expect(p3.messages.map((m: any) => m.message_id)).toEqual(["m1"]);
+        expect(p3.hasMore).toBe(false);
+
+        // Forward pagination from m2
+        const fwd = await (await chats.request(`/chat1/messages?limit=2&after=${p2.messages[0].timestamp}&afterId=${p2.messages[0].message_id}`)).json();
+        expect(fwd.messages.map((m: any) => m.message_id)).toEqual(["m3", "m4"]);
+        expect(fwd.hasNewer).toBe(true);
+    });
+
+    test("GET /:chatId/messages should support filter=deleted and filter=media", async () => {
+        db.upsertChat("chat1", "User 1", false);
+        db.saveMessage({ message_id: "m1", chat_id: "chat1", body: "Normal", timestamp: 100 });
+        db.saveMessage({ message_id: "m2", chat_id: "chat1", body: "Deleted 1", timestamp: 200 });
+        db.markDeleted("m2");
+        db.saveMessage({ message_id: "m3", chat_id: "chat1", body: "Img", type: "image", has_media: true, media_path: "images/a.jpg", timestamp: 300 });
+        db.saveMessage({ message_id: "m4", chat_id: "chat1", body: "Stk", type: "sticker", has_media: true, media_path: "stickers/s.webp", timestamp: 400 });
+
+        const delJson = await (await chats.request("/chat1/messages?filter=deleted")).json();
+        expect(delJson.messages.map((m: any) => m.message_id)).toEqual(["m2"]);
+
+        const mediaJson = await (await chats.request("/chat1/messages?filter=media")).json();
+        expect(mediaJson.messages.map((m: any) => m.message_id)).toEqual(["m3"]);
+    });
+
+    test("GET /:chatId/messages should support around=<messageId> and original_id", async () => {
+        db.upsertChat("chat1", "User 1", false);
+        for (let i = 1; i <= 7; i++) {
+            db.saveMessage({
+                message_id: `m${i}`,
+                original_id: i === 4 ? "orig-4" : null,
+                chat_id: "chat1",
+                body: `Msg ${i}`,
+                timestamp: i * 100,
+            });
+        }
+
+        const res = await (await chats.request("/chat1/messages?around=orig-4&limit=3")).json();
+        expect(res.targetMessageId).toBe("m4");
+        expect(res.messages.map((m: any) => m.message_id)).toEqual(["m3", "m4", "m5"]);
+        expect(res.hasMore).toBe(true);
+        expect(res.hasNewer).toBe(true);
+
+        const missing = await (await chats.request("/chat1/messages?around=nope&limit=3")).json();
+        expect(missing.messages).toEqual([]);
+        expect(missing.targetMessageId).toBeNull();
+    });
+
+    test("GET /search should scope by chatId and onlyDeleted", async () => {
+        db.upsertChat("chat1", "User 1", false);
+        db.upsertChat("chat2", "User 2", false);
+        db.saveMessage({ message_id: "c1-a", chat_id: "chat1", body: "alpha kept", timestamp: 100 });
+        db.saveMessage({ message_id: "c1-b", chat_id: "chat1", body: "alpha gone", timestamp: 200 });
+        db.markDeleted("c1-b");
+        db.saveMessage({ message_id: "c2-a", chat_id: "chat2", body: "alpha other", timestamp: 300 });
+        db.markDeleted("c2-a");
+
+        const scoped = await (await chats.request("/search?q=alpha&chatId=chat1")).json();
+        expect(scoped.messages.map((m: any) => m.message_id)).toEqual(["c1-b", "c1-a"]);
+
+        const delOnly = await (await chats.request("/search?q=alpha&chatId=chat1&onlyDeleted=true")).json();
+        expect(delOnly.messages.map((m: any) => m.message_id)).toEqual(["c1-b"]);
     });
 
     test("POST /:chatId/read should mark chat as seen", async () => {

@@ -10,7 +10,11 @@ export const [currentChatId, setCurrentChatId] = createSignal<string | null>(
 );
 export const [messages, setMessages] = createSignal<Message[]>([]);
 export const [isFetchingMessages, setIsFetchingMessages] = createSignal(false);
-export const messageCache = new Map<string, Message[]>();
+export const [hasMoreMessages, setHasMoreMessages] = createSignal(false);
+export const [hasNewerMessages, setHasNewerMessages] = createSignal(false);
+export const [isLoadingOlder, setIsLoadingOlder] = createSignal(false);
+export const [isLoadingNewer, setIsLoadingNewer] = createSignal(false);
+export const messageCache = new Map<string, { messages: Message[]; hasMore: boolean }>();
 export const prefetchInProgress = new Set<string>();
 export const [stats, setStats] = createSignal<Stats>({
   connected: false,
