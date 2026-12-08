@@ -8,18 +8,29 @@ const tempDir = mkdtempSync(join(tmpdir(), "whatsapp-processor-test-"));
 process.env.DATA_DIR = tempDir;
 process.env.DB_PATH = join(tempDir, "messages.db");
 
+let mockDecryptShouldFailOnce = false;
+
 import { proto } from "@whiskeysockets/baileys";
 mock.module("@whiskeysockets/baileys/lib/Utils/crypto.js", () => {
   return {
     aesDecryptGCM: (encPayload: Uint8Array) => {
+      if (mockDecryptShouldFailOnce) {
+        mockDecryptShouldFailOnce = false;
+        throw new Error("Unsupported state or unable to authenticate data");
+      }
       if (encPayload && encPayload.length > 0) {
         return proto.Message.encode({
-          conversation: "Decrypted from secretEncryptedMessage mock"
+          protocolMessage: {
+            type: proto.Message.ProtocolMessage.Type.MESSAGE_EDIT,
+            editedMessage: {
+              conversation: "Decrypted from secretEncryptedMessage mock",
+            },
+          },
         }).finish();
       }
       return new Uint8Array(0);
     },
-    hkdf: () => Buffer.alloc(32)
+    hmacSign: () => Buffer.alloc(32),
   };
 });
 
@@ -364,10 +375,53 @@ describe("MessageProcessor", () => {
         const edited = db.getMessage("target-msg-id");
         expect(edited.body).toBe("Decrypted from secretEncryptedMessage mock");
 
-        // 4. Verify that edit history was recorded
+        // 4. Verify that edit history was recorded and broadcast fired
         const history = db.raw.query("SELECT * FROM message_edits WHERE message_id = ?").all("target-msg-id");
         expect(history).toHaveLength(1);
         expect(history[0].old_body).toBe("Original text");
         expect(history[0].new_body).toBe("Decrypted from secretEncryptedMessage mock");
+        expect(mockBroadcast).toHaveBeenCalledWith("message_edited", expect.objectContaining({
+            message_id: "target-msg-id",
+            body: "Decrypted from secretEncryptedMessage mock",
+        }));
+    });
+
+    test("should retry alternate JID candidates when first secretEncryptedMessage decryption candidate fails", async () => {
+        db.upsertChat("12345@s.whatsapp.net", "User 1", false);
+        db.raw.query("INSERT INTO monitored_chats (chat_id) VALUES (?)").run("12345@s.whatsapp.net");
+        db.raw.query(`
+            INSERT INTO messages (message_id, chat_id, body, timestamp, message_secret, sender_id)
+            VALUES (?, ?, ?, ?, ?, ?)
+        `).run("target-msg-lid-id", "12345@s.whatsapp.net", "Before edit", Math.floor(Date.now() / 1000), Buffer.from("dummy-secret").toString("base64"), "12345@s.whatsapp.net");
+
+        mockSock.user = { id: "me@s.whatsapp.net", lid: "111111@lid" };
+        mockDecryptShouldFailOnce = true;
+        spyOn(syncService, 'resolvePN').mockImplementation(async (jid: string) =>
+            jid === "999999@lid" ? "12345@s.whatsapp.net" : jid,
+        );
+
+        const msg = {
+            key: {
+                remoteJid: "999999@lid",
+                remoteJidAlt: "12345@s.whatsapp.net",
+                id: "edit-secret-lid-msg",
+                fromMe: true,
+                addressingMode: "lid",
+            },
+            message: {
+                secretEncryptedMessage: {
+                    targetMessageKey: { remoteJid: "999999@lid", id: "target-msg-lid-id", fromMe: true },
+                    encPayload: Buffer.from("encrypted-payload-bytes").toString("base64"),
+                    encIv: Buffer.from("iv-bytes").toString("base64"),
+                    secretEncType: 2,
+                },
+            },
+            messageTimestamp: Math.floor(Date.now() / 1000),
+        };
+
+        await processor.handleMessage(msg as any);
+
+        const edited = db.getMessage("target-msg-lid-id");
+        expect(edited.body).toBe("Decrypted from secretEncryptedMessage mock");
     });
 });

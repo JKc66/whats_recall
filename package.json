@@ -14,17 +14,17 @@
     "t": "bun test --only-failures"
   },
   "dependencies": {
-    "@whiskeysockets/baileys": "^7.0.0-rc13",
-    "evlog": "^2.11.0",
-    "hono": "^4.7.0",
-    "pino": "^10.3.1"
+    "@whiskeysockets/baileys": "^7.1.1",
+    "evlog": "^2.39.0",
+    "hono": "^4.13.24",
+    "pino": "^10.4.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
-    "@types/bun": "^1.3.11",
-    "eslint": "^10.1.0",
-    "globals": "^17.4.0",
-    "typescript": "^6.0.2",
-    "typescript-eslint": "^8.58.0"
+    "@types/bun": "^1.4.5",
+    "eslint": "^10.16.0",
+    "globals": "^17.15.0",
+    "typescript": "^6.0.3",
+    "typescript-eslint": "^8.75.0"
   }
 }

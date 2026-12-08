@@ -5,7 +5,7 @@ import {
     isJidGroup,
     proto,
 } from "@whiskeysockets/baileys";
-import { aesDecryptGCM, hkdf, hmacSign } from "@whiskeysockets/baileys/lib/Utils/crypto.js";
+import { aesDecryptGCM, hmacSign } from "@whiskeysockets/baileys/lib/Utils/crypto.js";
 import { log } from "../logger.js";
 import { getDb, getMediaDir } from "../db/database.js";
 import { syncService } from "./sync.ts";
@@ -73,27 +73,41 @@ function generateMessageSecretKey(
     return hmacSign(sign, key0, "sha256");
 }
 
+function extractDecryptedEditContent(decrypted: any): any {
+    if (!decrypted) return null;
+    return (
+        decrypted.protocolMessage?.editedMessage ??
+        decrypted.editedMessage?.message ??
+        decrypted
+    );
+}
+
 function decryptEditedMessage(
     encPayload: Uint8Array,
     encIv: Uint8Array,
     secret: Uint8Array,
     originalMsgId: string,
-    originalSender: string,
-    modificationSender: string,
+    candidates: Array<{ originalSender: string; modificationSender: string }>,
 ): any | null {
-    try {
-        const decKey = generateMessageSecretKey(
-            originalMsgId,
-            originalSender,
-            modificationSender,
-            secret,
-        );
-        const decrypted = aesDecryptGCM(encPayload, decKey, encIv, new Uint8Array(0));
-        return proto.Message.decode(decrypted);
-    } catch (err: any) {
-        log("PROCESSOR", `Decryption of edit failed: ${err.message}`);
-        return null;
+    let lastError: string | null = null;
+    for (const { originalSender, modificationSender } of candidates) {
+        try {
+            const decKey = generateMessageSecretKey(
+                originalMsgId,
+                originalSender,
+                modificationSender,
+                secret,
+            );
+            const decrypted = aesDecryptGCM(encPayload, decKey, encIv, new Uint8Array(0));
+            return proto.Message.decode(decrypted);
+        } catch (err: any) {
+            lastError = err.message;
+        }
     }
+    if (lastError) {
+        log("PROCESSOR", `Decryption of edit failed: ${lastError}`);
+    }
+    return null;
 }
 
 export class MessageProcessor {
@@ -142,6 +156,113 @@ export class MessageProcessor {
 
         senderId = await syncService.resolvePN(senderId, this.sock);
         return senderId;
+    }
+
+    private async collectEditJidForms(
+        rawJid?: string | null,
+        altJid?: string | null,
+    ): Promise<string[]> {
+        const forms: string[] = [];
+        const add = (jid?: string | null) => {
+            if (!jid) return;
+            const normalized = jidNormalizedUser(jid);
+            if (normalized && !forms.includes(normalized)) {
+                forms.push(normalized);
+            }
+        };
+
+        add(rawJid);
+        add(altJid);
+        if (rawJid) {
+            add(await syncService.resolvePN(rawJid, this.sock));
+            add(await syncService.resolveLID(rawJid, this.sock));
+        }
+        if (altJid) {
+            add(await syncService.resolvePN(altJid, this.sock));
+            add(await syncService.resolveLID(altJid, this.sock));
+        }
+        return forms;
+    }
+
+    private async buildEditDecryptCandidates(
+        msg: WAMessage,
+        targetKey: any,
+        rawChatId: string,
+        storedSenderId?: string | null,
+    ): Promise<Array<{ originalSender: string; modificationSender: string }>> {
+        const ownForms: string[] = [];
+        const addOwn = (jid?: string | null) => {
+            if (!jid) return;
+            const normalized = jidNormalizedUser(jid);
+            if (normalized && !ownForms.includes(normalized)) {
+                ownForms.push(normalized);
+            }
+        };
+
+        if (msg.key?.addressingMode === "lid") {
+            addOwn(this.sock.user?.lid);
+            addOwn(this.sock.user?.id);
+        } else {
+            addOwn(this.sock.user?.id);
+            addOwn(this.sock.user?.lid);
+        }
+
+        const msgAlt =
+            (msg.key as any).participantAlt ||
+            (msg.key as any).remoteJidAlt ||
+            null;
+        const modForms = msg.key.fromMe
+            ? ownForms
+            : await this.collectEditJidForms(
+                  msg.key.participant || msg.key.remoteJid || rawChatId,
+                  msgAlt,
+              );
+
+        let origForms: string[];
+        if (targetKey.participant) {
+            origForms = await this.collectEditJidForms(
+                targetKey.participant,
+                msgAlt,
+            );
+        } else if (targetKey.fromMe) {
+            origForms = ownForms.length ? [...ownForms] : [...modForms];
+        } else {
+            origForms = await this.collectEditJidForms(
+                targetKey.remoteJid || rawChatId,
+                msgAlt,
+            );
+        }
+
+        if (storedSenderId) {
+            for (const form of await this.collectEditJidForms(storedSenderId)) {
+                if (!origForms.includes(form)) origForms.push(form);
+            }
+        }
+
+        const pairs: Array<{ originalSender: string; modificationSender: string }> = [];
+        const seen = new Set<string>();
+        const pushPair = (originalSender: string, modificationSender: string) => {
+            const key = `${originalSender}\u0000${modificationSender}`;
+            if (seen.has(key)) return;
+            seen.add(key);
+            pairs.push({ originalSender, modificationSender });
+        };
+
+        // Prefer matching domain pairs (LID/LID or PN/PN) before mixed fallbacks
+        for (const orig of origForms) {
+            for (const mod of modForms) {
+                if (orig.includes("@lid") === mod.includes("@lid")) {
+                    pushPair(orig, mod);
+                }
+            }
+        }
+        for (const orig of origForms) {
+            for (const mod of modForms) {
+                pushPair(orig, mod);
+            }
+        }
+
+        return pairs;
     }
 
     private async handleRevoke(currentKey: any, revokedKey: any) {
@@ -345,6 +466,8 @@ export class MessageProcessor {
                 old_body: oldBody,
                 updated_at: new Date().toISOString(),
             });
+        } else {
+            log("PROCESSOR", `Edit aborted: no body for type=${mType} (${messageId})`);
         }
     }
 
@@ -465,33 +588,19 @@ export class MessageProcessor {
                         }
 
                         const secret = Buffer.from(oldMsg.message_secret, "base64");
-                        const ownSender = jidNormalizedUser(
-                            msg.key?.addressingMode === "lid" && this.sock.user?.lid
-                                ? this.sock.user.lid
-                                : this.sock.user.id,
+                        const candidates = await this.buildEditDecryptCandidates(
+                            msg,
+                            targetKey,
+                            rawChatId,
+                            oldMsg.sender_id,
                         );
-                        const envelopeAuthorRaw = msg.key.fromMe
-                            ? ownSender
-                            : jidNormalizedUser(
-                                  msg.key.participant ||
-                                      msg.key.remoteJid ||
-                                      rawChatId,
-                              );
-                        const originalSender = jidNormalizedUser(
-                            targetKey.participant ||
-                                (targetKey.fromMe
-                                    ? envelopeAuthorRaw
-                                    : targetKey.remoteJid || rawChatId),
-                        );
-                        const modificationSender = envelopeAuthorRaw;
 
                         const decrypted = decryptEditedMessage(
                             encPayload,
                             encIv,
                             secret,
                             targetKey.id,
-                            originalSender,
-                            modificationSender,
+                            candidates,
                         );
                         if (decrypted) {
                             log("PROCESSOR", `Decrypted edit for ${targetKey.id}`);
@@ -500,9 +609,8 @@ export class MessageProcessor {
                             if (editKey.participant) {
                                 editKey.participant = await syncService.resolvePN(editKey.participant, this.sock);
                             }
-                            log("PROCESSOR", `about to handleEdit: remoteJid=${editKey.remoteJid} participant=${editKey.participant} fromMe=${editKey.fromMe}`);
-                            await this.handleEdit(editKey, decrypted);
-                            log("PROCESSOR", `handleEdit completed for ${targetKey.id}`);
+                            const unwrappedEdit = extractDecryptedEditContent(decrypted);
+                            await this.handleEdit(editKey, unwrappedEdit);
                         }
                     } else {
                         log("PROCESSOR", `Edit decryption skipped: original message secret not found in DB (${targetKey.id})`);
