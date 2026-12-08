@@ -9,7 +9,7 @@ import { aesDecryptGCM, hmacSign } from "@whiskeysockets/baileys/lib/Utils/crypt
 import { log } from "../logger.js";
 import { getDb, getMediaDir } from "../db/database.js";
 import { syncService } from "./sync.ts";
-import { downloadMedia, downloadProfilePic } from "./media.ts";
+import { downloadMedia, downloadProfilePic, saveThumbnailBuffer } from "./media.ts";
 import { join } from "path";
 import { BroadcastFn, WhatsAppMessage } from "../types.ts";
 import {
@@ -749,36 +749,65 @@ export class MessageProcessor {
                     quotedMediaTypes.includes(qMsgType) &&
                     qContent
                 ) {
-                    log("PROCESSOR", "Downloading quoted view-once...");
-                    try {
-                        const fakeMsg = {
-                            message: qMsg,
-                            key: {
-                                remoteJid: chatId,
-                                id: quotedStanzaId,
-                                participant: rawQuotedSender,
-                            },
-                        } as any;
-                        const res = await downloadMedia(
-                            fakeMsg,
-                            qMsgType.replace("Message", ""),
-                            this.sock,
-                        );
-                        if (res) {
-                            quotedViewOnceMedia = {
-                                ...res,
-                                type: qMsgType.replace("Message", ""),
-                            };
-                            log(
-                                "PROCESSOR",
-                                `✅ Quoted view-once: ${quotedViewOnceMedia.path}`,
-                            );
-                        }
-                    } catch (e: any) {
+                    const hasDownloadableSource = Boolean(
+                        qContent.url ||
+                            qContent.directPath ||
+                            qContent.thumbnailDirectPath,
+                    );
+                    if (!hasDownloadableSource && !qContent.jpegThumbnail) {
                         log(
                             "PROCESSOR",
-                            `❌ Quoted view-once failed: ${e.message}`,
+                            `Quoted view-once unavailable [${qMsgType}]: WhatsApp omitted media fields (${Object.keys(qContent).join(",")})`,
                         );
+                    } else {
+                        log("PROCESSOR", "Downloading quoted view-once...");
+                        try {
+                            if (hasDownloadableSource) {
+                                const fakeMsg = {
+                                    message: qMsg,
+                                    key: {
+                                        remoteJid: chatId,
+                                        id: quotedStanzaId,
+                                        participant: rawQuotedSender,
+                                    },
+                                } as any;
+                                const res = await downloadMedia(
+                                    fakeMsg,
+                                    qMsgType.replace("Message", ""),
+                                    this.sock,
+                                );
+                                if (res) {
+                                    quotedViewOnceMedia = {
+                                        ...res,
+                                        type: qMsgType.replace("Message", ""),
+                                    };
+                                    log(
+                                        "PROCESSOR",
+                                        `✅ Quoted view-once: ${quotedViewOnceMedia.path}`,
+                                    );
+                                }
+                            }
+                            if (!quotedViewOnceMedia && qContent.jpegThumbnail) {
+                                const thumbRes = await saveThumbnailBuffer(
+                                    qContent.jpegThumbnail,
+                                );
+                                if (thumbRes) {
+                                    quotedViewOnceMedia = {
+                                        ...thumbRes,
+                                        type: "image",
+                                    };
+                                    log(
+                                        "PROCESSOR",
+                                        `✅ Quoted view-once thumbnail fallback: ${quotedViewOnceMedia.path}`,
+                                    );
+                                }
+                            }
+                        } catch (e: any) {
+                            log(
+                                "PROCESSOR",
+                                `❌ Quoted view-once failed: ${e.message}`,
+                            );
+                        }
                     }
                 }
             }

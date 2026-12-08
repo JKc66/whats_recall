@@ -22,7 +22,7 @@ mock.module("@whiskeysockets/baileys", () => ({
 });
 
 import { getDb } from "../src/db/database.ts";
-import { downloadMedia, downloadProfilePic } from "../src/whatsapp/media.ts";
+import { downloadMedia, downloadProfilePic, saveThumbnailBuffer } from "../src/whatsapp/media.ts";
 
 describe("Media Utils", () => {
     let db: any;
@@ -115,5 +115,19 @@ describe("Media Utils", () => {
         const message = { message: { conversation: "hello" } };
         const result = await downloadMedia(message as any, "image");
         expect(result).toBeNull();
+    });
+
+    test("saveThumbnailBuffer should save jpegThumbnail bytes and return path", async () => {
+        const thumbBytes = Buffer.from("fake-jpeg-thumbnail-data");
+        const result = await saveThumbnailBuffer(thumbBytes);
+        expect(result).not.toBeNull();
+        expect(result?.path).toMatch(/^images\/vo_thumb_[a-f0-9]{16}\.jpg$/);
+        expect(result?.sha256hex).toBeTruthy();
+        expect(existsSync(join(process.env.MEDIA_DIR!, result!.path))).toBe(true);
+    });
+
+    test("saveThumbnailBuffer should return null for empty input", async () => {
+        expect(await saveThumbnailBuffer(null)).toBeNull();
+        expect(await saveThumbnailBuffer(Buffer.alloc(0))).toBeNull();
     });
 });

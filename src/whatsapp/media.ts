@@ -59,6 +59,79 @@ function ensureDir(path: string) {
   }
 }
 
+function findReusableMediaPath(sha256hex: string): string | null {
+  const candidates = getDb().getMediaBySha256(sha256hex);
+  for (const existing of candidates) {
+    const fullPath = join(getMediaDir(), existing.media_path);
+    if (existsSync(fullPath)) {
+      return existing.media_path;
+    }
+  }
+  return null;
+}
+
+function toBuffer(value: unknown): Buffer | null {
+  if (!value) return null;
+  if (Buffer.isBuffer(value)) return value;
+  if (value instanceof Uint8Array) return Buffer.from(value);
+  if (typeof value === 'string') return Buffer.from(value, 'base64');
+  if (typeof value === 'object' && (value as any).type === 'Buffer' && Array.isArray((value as any).data)) {
+    return Buffer.from((value as any).data);
+  }
+  return null;
+}
+
+async function persistMediaBuffer(
+  buffer: Buffer,
+  type: string,
+  sha256hex: string | null,
+  prefixOverride?: string,
+): Promise<{ path: string; sha256hex: string | null } | null> {
+  if (!buffer || buffer.length === 0) return null;
+
+  let resolvedHash = sha256hex;
+  if (!resolvedHash) {
+    resolvedHash = await computeHash(buffer);
+    const existingPath = findReusableMediaPath(resolvedHash);
+    if (existingPath) {
+      log('MEDIA', `Reusing existing media for calculated SHA256: ${resolvedHash.slice(0, 8)}…`);
+      return { path: existingPath, sha256hex: resolvedHash };
+    }
+  }
+
+  const subdir = SUBDIR_MAP[type] || 'others';
+  const prefixMap: Record<string, string> = {
+    image: 'img_',
+    video: 'vid_',
+    audio: 'aud_',
+    ptt: 'ptt_',
+    sticker: 'stk_',
+    ptv: 'ptv_',
+    document: 'doc_'
+  };
+  const prefix = prefixOverride || prefixMap[type] || 'med_';
+  const hashPart = resolvedHash ? resolvedHash.slice(0, 16) : crypto.randomUUID();
+  const filename = `${prefix}${hashPart}`;
+  const extension = getExtension(type);
+  const relativePath = `${subdir}/${filename}.${extension}`;
+  const fullPath = join(getMediaDir(), relativePath);
+
+  ensureDir(fullPath);
+  await writeFile(fullPath, buffer);
+  return { path: relativePath, sha256hex: resolvedHash };
+}
+
+export async function saveThumbnailBuffer(rawThumb: unknown): Promise<{ path: string; sha256hex: string | null } | null> {
+  try {
+    const buffer = toBuffer(rawThumb);
+    if (!buffer || buffer.length === 0) return null;
+    return await persistMediaBuffer(buffer, 'image', null, 'vo_thumb_');
+  } catch (err: any) {
+    log('MEDIA', `Failed to save thumbnail fallback: ${err.message}`);
+    return null;
+  }
+}
+
 export async function downloadMedia(message: WAMessage, type: string, sock?: any): Promise<{ path: string, sha256hex: string | null } | null> {
   const db = getDb();
   const settings = db.getSettings();
@@ -87,13 +160,10 @@ export async function downloadMedia(message: WAMessage, type: string, sock?: any
     let sha256hex: string | null = null;
     if (mediaObj.fileSha256) {
       sha256hex = Buffer.from(mediaObj.fileSha256).toString('hex');
-      const candidates = db.getMediaBySha256(sha256hex);
-      for (const existing of candidates) {
-        const fullPath = join(getMediaDir(), existing.media_path);
-        if (existsSync(fullPath)) {
-          log('MEDIA', `Reusing existing media for SHA256: ${sha256hex.slice(0, 8)}…`);
-          return { path: existing.media_path, sha256hex };
-        }
+      const existingPath = findReusableMediaPath(sha256hex);
+      if (existingPath) {
+        log('MEDIA', `Reusing existing media for SHA256: ${sha256hex.slice(0, 8)}…`);
+        return { path: existingPath, sha256hex };
       }
       log('MEDIA', `Deduplication suggested for ${sha256hex.slice(0, 8)} but no valid file found. Proceeding to download...`);
     }
@@ -111,9 +181,13 @@ export async function downloadMedia(message: WAMessage, type: string, sock?: any
       ) as Buffer;
     } catch (_err) {
       log('MEDIA', `Standard direct download failed for ${type}, attempting manual fallback...`);
-      // Manual fallback using low-level content downloader for types like lottieSticker
-      const bType = (type === 'lottieSticker' ? 'sticker' : (type === 'ptv' ? 'video' : type)) as any;
-      const stream = await downloadContentFromMessage(mediaObj, bType);
+      // Manual fallback using low-level content downloader for types like lottieSticker or thumbnailDirectPath
+      const useThumbLink = !mediaObj.directPath && !mediaObj.url && !!mediaObj.thumbnailDirectPath;
+      const bType = (useThumbLink
+        ? 'thumbnail-link'
+        : (type === 'lottieSticker' ? 'sticker' : (type === 'ptv' ? 'video' : type))) as any;
+      const sourceObj = useThumbLink ? { ...mediaObj, directPath: mediaObj.thumbnailDirectPath } : mediaObj;
+      const stream = await downloadContentFromMessage(sourceObj, bType);
       
       const chunks = [];
       for await (const chunk of stream) {
@@ -122,41 +196,7 @@ export async function downloadMedia(message: WAMessage, type: string, sock?: any
       buffer = Buffer.concat(chunks);
     }
 
-    if (!buffer || buffer.length === 0) return null;
-
-    // Verify SHA256 if not provided in message (offloaded to worker)
-    if (!sha256hex) {
-      sha256hex = await computeHash(buffer);
-      const candidates = db.getMediaBySha256(sha256hex);
-      for (const existing of candidates) {
-        const fullPath = join(getMediaDir(), existing.media_path);
-        if (existsSync(fullPath)) {
-          log('MEDIA', `Reusing existing media for calculated SHA256: ${sha256hex.slice(0, 8)}…`);
-          return { path: existing.media_path, sha256hex };
-        }
-      }
-    }
-
-    const subdir = SUBDIR_MAP[type] || 'others';
-    const prefixMap: Record<string, string> = {
-      image: 'img_',
-      video: 'vid_',
-      audio: 'aud_',
-      ptt: 'ptt_',
-      sticker: 'stk_',
-      ptv: 'ptv_',
-      document: 'doc_'
-    };
-    const prefix = prefixMap[type] || 'med_';
-    const hashPart = sha256hex ? sha256hex.slice(0, 16) : crypto.randomUUID();
-    const filename = `${prefix}${hashPart}`;
-    const extension = getExtension(type);
-    const relativePath = `${subdir}/${filename}.${extension}`;
-    const fullPath = join(getMediaDir(), relativePath);
-
-    ensureDir(fullPath);
-    await writeFile(fullPath, buffer);
-    return { path: relativePath, sha256hex };
+    return await persistMediaBuffer(buffer, type, sha256hex);
   } catch (err: any) {
     log('MEDIA', `Failed to download media: ${err.message}`);
     return null;
